@@ -116,7 +116,13 @@ window.localTextEditor = (() => {
             element?.focus();
         },
 
-        getEditorText: (element) => element?.innerText?.replace(/\r\n/g, "\n") ?? "",
+        getEditorText: (element) => {
+            if (!element) {
+                return "";
+            }
+
+            return element.innerText.replace(/\r\n/g, "\n");
+        },
 
         setEditorContent: (element, text) => {
             if (!element) {
