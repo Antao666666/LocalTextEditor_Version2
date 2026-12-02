@@ -5,7 +5,6 @@
 @using LocalTextEditor.Models
 @using LocalTextEditor.Services
 @inject IJSRuntime JS
-@inject DiffService DiffService
 
 <PageTitle>LocalTextEditor</PageTitle>
 
@@ -62,6 +61,7 @@
 				{
 					<button class="color-swatch" style="background-color: @color" @onmousedown:preventDefault="true" @onclick="() => ApplyTextColorAsync(color)" title="Цвет текста @color" aria-label="Цвет текста @color"></button>
 				}
+
 			</div>
 		</div>
 		<div class="alignment-group" aria-label="Выравнивание текста">
@@ -78,20 +78,42 @@
 					<button @onclick="OpenSearchAsync">Найти <span>Ctrl+F</span></button>
 					<label class="menu-toggle"><span>Перенос строк</span><input type="checkbox" @bind="WordWrap" @bind:after="SaveEditorSettingsAsync" /></label>
 					<button @onclick="ResetEditorSettingsAsync">Сбросить вид</button>
-					<button @onclick="OpenAsync">Открыть файл</button>
-					<button @onclick="SynchronizeAsync" disabled="@(!HasActiveFileHandle)">Синхронизировать</button>
+					<button @onclick="OpenWithConfirmationAsync">Открыть файл</button>
 					<button @onclick="SaveAsync" disabled="@(!CanSave)">Сохранить</button>
 					<button @onclick="SaveAsAsync" disabled="@(!CanSave)">Сохранить как</button>
 					<button @onclick="DownloadAsync" disabled="@(!CanDownload)">Скачать</button>
-					<button @onclick="NewDocumentAsync">Новый документ</button>
+					<button @onclick="NewDocumentWithConfirmationAsync">Новый документ</button>
 				</div>
 			}
+
+	@if (ExternalChangePending)
+	{
+		<div class="notice warning">
+			<strong>Файл изменён вне приложения.</strong>
+			Сохранение заблокировано до выбора действия в окне подтверждения.
+		</div>
+	}
 		</div>
 	</section>
 
 	@if (!string.IsNullOrWhiteSpace(ErrorText))
 	{
 		<div class="notice error"><strong>Ошибка:</strong> @ErrorText</div>
+	}
+
+	@if (ShowSaveConfirmation)
+	{
+		<div class="modal-backdrop" @onclick="CancelSaveConfirmation">
+			<section class="save-confirmation-modal" @onclick:stopPropagation="true" role="dialog" aria-modal="true" aria-labelledby="save-confirmation-title">
+				<h2 id="save-confirmation-title">@(ExternalChangePending ? "Файл изменён вне приложения" : "Есть несохранённые изменения")</h2>
+				<p>@(ExternalChangePending ? "Открытый файл был изменён в другой программе. Выберите, что сделать с текущей версией редактора." : "В текущем документе есть несохранённые изменения. Если их не сохранить, они будут потеряны.")</p>
+				<div class="save-confirmation-actions">
+					<button class="primary" @onclick="SaveAndContinueAsync">Сохранить</button>
+					<button @onclick="DiscardAndContinueAsync">Не сохранять</button>
+					<button @onclick="CancelSaveConfirmation">Отмена</button>
+				</div>
+			</section>
+		</div>
 	}
 
 	@if (CacheAvailable)
@@ -107,16 +129,6 @@
 	{
 		<div class="notice warning">
 			Кэш восстановлен, но доступ к файлу браузером не сохранён. Откройте файл заново для сравнения и сохранения обратно.
-		</div>
-	}
-
-	@if (ExternalChangePending)
-	{
-		<div class="notice warning">
-			<strong>Файл изменён извне.</strong>
-			Сохранение заблокировано до синхронизации.
-			<button @onclick="LoadFromDiskAsync">Загрузить версию файла</button>
-			<button @onclick="CompareAsync">Сравнить версии</button>
 		</div>
 	}
 
@@ -147,26 +159,6 @@
 				 spellcheck="false"
 				 data-placeholder="Откройте локальный файл или начните вводить текст..."></div>
 	</section>
-
-	@if (!string.IsNullOrWhiteSpace(DifferenceReport))
-	{
-		<section class="diff-card">
-			<div class="section-heading">
-				<h2>Сравнение версий</h2>
-				<button class="link-button" @onclick="ClearDifference">Закрыть</button>
-			</div>
-			<pre>@DifferenceReport</pre>
-			@if (SynchronizationAvailable)
-			{
-				<div class="sync-actions">
-					<button @onclick="LoadFromDiskAsync">Загрузить версию файла</button>
-					<button class="primary" @onclick="WriteEditorToDiskAsync">Записать редактор в файл</button>
-				</div>
-			}
-
-		</section>
-	}
-
 	@if (ShowInfo)
 	{
 		<div class="modal-backdrop" @onclick="ToggleInfo">
@@ -194,12 +186,11 @@
 	private string LastKnownFileHash { get; set; } = string.Empty;
 	private string StatusText { get; set; } = "Готово";
 	private string ErrorText { get; set; } = string.Empty;
-	private string DifferenceReport { get; set; } = string.Empty;
 	private string CachedPath { get; set; } = string.Empty;
 	private DateTime? LastCacheTime { get; set; }
 	private bool ExternalChangePending { get; set; }
 	private bool CacheAvailable { get; set; }
-	private bool SynchronizationAvailable { get; set; }
+	private bool ShowSaveConfirmation { get; set; }
 	private bool _disposed;
 	private bool _browserRendered;
 	private bool _hasActiveFileHandle;
@@ -224,6 +215,8 @@
 	private CancellationTokenSource? _cacheDebounceCts;
 	private Timer? _externalCheckTimer;
 	private readonly SemaphoreSlim _externalCheckGate = new(1, 1);
+	private PendingAction _pendingAction;
+	private bool _allowExternalOverwrite;
 
 	private bool HasFile => !string.IsNullOrWhiteSpace(FileName);
 	private bool HasDocument => HasFile;
@@ -347,12 +340,6 @@
 	private void ToggleInfo() => ShowInfo = !ShowInfo;
 
 	private void ToggleMenu() => IsMenuOpen = !IsMenuOpen;
-
-	private async Task SynchronizeAsync()
-	{
-		IsMenuOpen = false;
-		await CompareAsync();
-	}
 
 	private async Task OpenSearchAsync()
 	{
@@ -494,11 +481,8 @@
 			LastKnownFileHash = CacheService.CalculateHash(file.Text);
 			await UpdateBeforeUnloadWarningAsync();
 			ExternalChangePending = false;
-			DifferenceReport = string.Empty;
-			SynchronizationAvailable = false;
 			StatusText = "Документ открыт";
-			if (HasActiveFileHandle)
-				StartExternalCheck();
+			StartExternalCheck();
 			await SaveCacheAsync();
 		}
 		catch (JSException ex) when (ex.Message.Contains("AbortError", StringComparison.OrdinalIgnoreCase))
@@ -511,6 +495,19 @@
 		}
 	}
 
+	private async Task OpenWithConfirmationAsync()
+	{
+		IsMenuOpen = false;
+		if (HasUnsavedChanges || ExternalChangePending)
+		{
+			_pendingAction = PendingAction.Open;
+			ShowSaveConfirmation = true;
+			return;
+		}
+
+		await OpenAsync();
+	}
+
 	private async Task SaveAsync()
 	{
 		ClearMessage();
@@ -520,18 +517,12 @@
 			return;
 		}
 
-		if (ExternalChangePending)
-		{
-			ErrorText = "Файл изменён извне. Сначала выполните синхронизацию.";
-			return;
-		}
-
 		try
 		{
-			if (await HasExternalChangeAsync())
+			if (ExternalChangePending && !_allowExternalOverwrite)
 			{
-				ExternalChangePending = true;
-				StatusText = "Обнаружен конфликт изменений";
+				_pendingAction = PendingAction.None;
+				ShowSaveConfirmation = true;
 				return;
 			}
 
@@ -544,8 +535,9 @@
 
 			LastSavedText = EditorText;
 			LastKnownFileHash = CacheService.CalculateHash(EditorText);
-			await UpdateBeforeUnloadWarningAsync();
 			ExternalChangePending = false;
+			_allowExternalOverwrite = false;
+			await UpdateBeforeUnloadWarningAsync();
 			StatusText = "Файл сохранён на компьютере";
 			await SaveCacheAsync();
 		}
@@ -576,8 +568,8 @@
 			LastSavedText = EditorText;
 			LastKnownFileHash = CacheService.CalculateHash(EditorText);
 			await UpdateBeforeUnloadWarningAsync();
-			ExternalChangePending = false;
 			StatusText = "Файл сохранён как";
+			ExternalChangePending = false;
 			StartExternalCheck();
 			await SaveCacheAsync();
 		}
@@ -694,12 +686,6 @@
 	private async Task NewDocumentAsync()
 	{
 		ClearMessage();
-		if (HasUnsavedChanges)
-		{
-			ErrorText = "Сначала сохраните текущие изменения или скачайте файл.";
-			return;
-		}
-
 		FileName = string.Empty;
 		_hasActiveFileHandle = false;
 		EditorText = string.Empty;
@@ -708,12 +694,62 @@
 		LastSavedText = string.Empty;
 		LastKnownFileHash = string.Empty;
 		await UpdateBeforeUnloadWarningAsync();
-		ExternalChangePending = false;
-		DifferenceReport = string.Empty;
-		SynchronizationAvailable = false;
-		StopExternalCheck();
 		StatusText = "Новый документ";
 		await SaveCacheAsync();
+	}
+
+	private async Task NewDocumentWithConfirmationAsync()
+	{
+		IsMenuOpen = false;
+		if (HasUnsavedChanges || ExternalChangePending)
+		{
+			_pendingAction = PendingAction.NewDocument;
+			ShowSaveConfirmation = true;
+			return;
+		}
+
+		await NewDocumentAsync();
+	}
+
+	private void CancelSaveConfirmation()
+	{
+		ShowSaveConfirmation = false;
+		_pendingAction = PendingAction.None;
+	}
+
+	private async Task SaveAndContinueAsync()
+	{
+		PendingAction action = _pendingAction;
+		_allowExternalOverwrite = true;
+		ShowSaveConfirmation = false;
+		_pendingAction = PendingAction.None;
+		await SaveAsync();
+
+		if (HasUnsavedChanges || ExternalChangePending)
+			return;
+
+		if (action == PendingAction.Open)
+			await OpenAsync();
+		else if (action == PendingAction.NewDocument)
+			await NewDocumentAsync();
+		else if (action == PendingAction.RestoreCache)
+			StatusText = "Восстановленный документ готов к работе";
+	}
+
+	private async Task DiscardAndContinueAsync()
+	{
+		PendingAction action = _pendingAction;
+		ShowSaveConfirmation = false;
+		_pendingAction = PendingAction.None;
+		ExternalChangePending = false;
+		_allowExternalOverwrite = false;
+
+		if (action == PendingAction.Open)
+			await OpenAsync();
+		else if (action == PendingAction.NewDocument)
+			await NewDocumentAsync();
+		else if (action == PendingAction.RestoreCache)
+			StatusText = "Восстановленные изменения оставлены в редакторе";
 	}
 
 	private async Task SaveCacheAsync()
@@ -735,6 +771,7 @@
 			CacheAvailable = false;
 			StartCacheTimer();
 		}
+
 		catch (JSDisconnectedException)
 		{
 		}
@@ -745,6 +782,53 @@
 		{
 			ShowError("Ошибка сохранения локального кэша", ex);
 		}
+	}
+
+	private void StartExternalCheck()
+	{
+		StopExternalCheck();
+		_externalCheckTimer = new Timer(
+			_ => _ = CheckExternalChangeAsync(),
+			null,
+			1000,
+			1500);
+	}
+
+	private async Task CheckExternalChangeAsync()
+	{
+		if (_disposed || !HasActiveFileHandle || ExternalChangePending || !_externalCheckGate.Wait(0))
+			return;
+
+		try
+		{
+			FileData file = await JS.InvokeAsync<FileData>("localTextEditor.readCurrentFile");
+			if (CacheService.CalculateHash(file.Text) != LastKnownFileHash)
+			{
+				ExternalChangePending = true;
+				StatusText = "Файл изменён извне";
+				await InvokeAsync(StateHasChanged);
+			}
+		}
+		catch (JSDisconnectedException)
+		{
+		}
+		catch (InvalidOperationException)
+		{
+		}
+		catch (Exception ex)
+		{
+			await ReportErrorAsync($"Не удалось проверить изменения файла: {ex.Message}");
+		}
+		finally
+		{
+			_externalCheckGate.Release();
+		}
+	}
+
+	private void StopExternalCheck()
+	{
+		_externalCheckTimer?.Dispose();
+		_externalCheckTimer = null;
 	}
 
 	private async Task<CacheData?> LoadCacheAsync()
@@ -787,100 +871,15 @@
 			LastSavedText = string.Empty;
 			LastKnownFileHash = cache.BaseFileHash;
 			await UpdateBeforeUnloadWarningAsync();
-			ExternalChangePending = false;
 			CacheAvailable = false;
-			DifferenceReport = string.Empty;
-			SynchronizationAvailable = false;
-			StatusText = "Документ восстановлен из кэша";
+			_pendingAction = PendingAction.RestoreCache;
+			ShowSaveConfirmation = true;
+			StatusText = "Документ восстановлен из кэша — требуется подтверждение";
 		}
 		catch (Exception ex)
 		{
 			ShowError("Не удалось восстановить кэш", ex);
 		}
-	}
-
-	private async Task CompareAsync()
-	{
-		ClearMessage();
-		if (!HasActiveFileHandle)
-		{
-			ErrorText = "Сначала откройте локальный файл в браузере.";
-			return;
-		}
-
-		try
-		{
-			FileData file = await JS.InvokeAsync<FileData>("localTextEditor.readCurrentFile");
-			DifferenceReport = DiffService.Compare(EditorText, file.Text);
-			SynchronizationAvailable = true;
-			StatusText = "Версии сравнены";
-		}
-		catch (Exception ex)
-		{
-			ShowError("Не удалось прочитать локальный файл", ex);
-		}
-	}
-
-	private async Task LoadFromDiskAsync()
-	{
-		try
-		{
-			FileData file = await JS.InvokeAsync<FileData>("localTextEditor.readCurrentFile");
-			EditorText = file.Text;
-			await SetEditorContentAsync();
-			ResetHistory();
-			FileName = file.Name;
-			LastSavedText = file.Text;
-			LastKnownFileHash = CacheService.CalculateHash(file.Text);
-			await UpdateBeforeUnloadWarningAsync();
-			ExternalChangePending = false;
-			SynchronizationAvailable = false;
-			DifferenceReport = string.Empty;
-			StatusText = "Загружена версия файла";
-			await SaveCacheAsync();
-		}
-		catch (Exception ex)
-		{
-			ShowError("Не удалось загрузить версию файла", ex);
-		}
-	}
-
-	private async Task WriteEditorToDiskAsync()
-	{
-		if (!HasActiveFileHandle)
-			return;
-
-		try
-		{
-			bool saved = await JS.InvokeAsync<bool>("localTextEditor.saveCurrentFile", EditorText);
-			if (!saved)
-			{
-				ErrorText = "Браузер не предоставил доступ на запись в файл.";
-				return;
-			}
-
-			LastSavedText = EditorText;
-			LastKnownFileHash = CacheService.CalculateHash(EditorText);
-			ExternalChangePending = false;
-			DifferenceReport = string.Empty;
-			SynchronizationAvailable = false;
-			StatusText = "Версия редактора записана в файл";
-			await UpdateBeforeUnloadWarningAsync();
-			await SaveCacheAsync();
-		}
-		catch (Exception ex)
-		{
-			ShowError("Не удалось записать редактор в файл", ex);
-		}
-	}
-
-	private async Task<bool> HasExternalChangeAsync()
-	{
-		if (!HasActiveFileHandle || string.IsNullOrEmpty(LastKnownFileHash))
-			return false;
-
-		FileData file = await JS.InvokeAsync<FileData>("localTextEditor.readCurrentFile");
-		return CacheService.CalculateHash(file.Text) != LastKnownFileHash;
 	}
 
 	private void StartCacheTimer()
@@ -946,51 +945,6 @@
 		}
 	}
 
-	private void StartExternalCheck()
-	{
-		StopExternalCheck();
-		_externalCheckTimer = new Timer(
-			_ => _ = CheckExternalChangeAsync(),
-			null,
-			1000,
-			1500);
-	}
-
-	private async Task CheckExternalChangeAsync()
-	{
-		if (_disposed || !HasActiveFileHandle || ExternalChangePending ||
-			!_externalCheckGate.Wait(0))
-			return;
-
-		try
-		{
-			if (await HasExternalChangeAsync())
-			{
-				ExternalChangePending = true;
-				StatusText = "Файл изменён извне";
-				await InvokeAsync(StateHasChanged);
-			}
-		}
-		catch (JSDisconnectedException)
-		{
-		}
-		catch (InvalidOperationException)
-		{
-		}
-		catch (JSException ex)
-		{
-			await ReportErrorAsync($"Не удалось проверить изменения файла: {ex.Message}");
-		}
-		catch (Exception ex)
-		{
-			await ReportErrorAsync($"Не удалось проверить изменения файла: {ex.Message}");
-		}
-		finally
-		{
-			_externalCheckGate.Release();
-		}
-	}
-
 	private async Task ReportErrorAsync(string message)
 	{
 		if (_disposed)
@@ -1011,12 +965,6 @@
 		catch (InvalidOperationException)
 		{
 		}
-	}
-
-	private void StopExternalCheck()
-	{
-		_externalCheckTimer?.Dispose();
-		_externalCheckTimer = null;
 	}
 
 	private async Task UpdateBeforeUnloadWarningAsync()
@@ -1042,12 +990,6 @@
 	}
 
 	private bool CanUseJavaScript => _browserRendered && !_disposed;
-
-	private void ClearDifference()
-	{
-		DifferenceReport = string.Empty;
-		SynchronizationAvailable = false;
-	}
 
 	private void DismissCache() => CacheAvailable = false;
 
@@ -1084,6 +1026,14 @@
 		_cacheDebounceCts?.Dispose();
 		StopExternalCheck();
 		_dotNetReference?.Dispose();
+	}
+
+	private enum PendingAction
+	{
+		None,
+		Open,
+		NewDocument,
+		RestoreCache
 	}
 
 	private sealed class EditorSettings
