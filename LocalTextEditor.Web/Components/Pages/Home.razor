@@ -79,6 +79,7 @@
 					<label class="menu-toggle"><span>Перенос строк</span><input type="checkbox" @bind="WordWrap" @bind:after="SaveEditorSettingsAsync" /></label>
 					<button @onclick="ResetEditorSettingsAsync">Сбросить вид</button>
 					<button @onclick="OpenAsync">Открыть файл</button>
+					<button @onclick="SynchronizeAsync" disabled="@(!HasActiveFileHandle)">Синхронизировать</button>
 					<button @onclick="SaveAsync" disabled="@(!CanSave)">Сохранить</button>
 					<button @onclick="SaveAsAsync" disabled="@(!CanSave)">Сохранить как</button>
 					<button @onclick="DownloadAsync" disabled="@(!CanDownload)">Скачать</button>
@@ -346,6 +347,12 @@
 	private void ToggleInfo() => ShowInfo = !ShowInfo;
 
 	private void ToggleMenu() => IsMenuOpen = !IsMenuOpen;
+
+	private async Task SynchronizeAsync()
+	{
+		IsMenuOpen = false;
+		await CompareAsync();
+	}
 
 	private async Task OpenSearchAsync()
 	{
